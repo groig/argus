@@ -1,6 +1,13 @@
 defmodule ArgusWeb.PageControllerTest do
   use ArgusWeb.ConnCase
 
+  test "GET /llms.txt serves the agent guide without authentication", %{conn: conn} do
+    conn = get(conn, ~p"/llms.txt")
+
+    assert get_resp_header(conn, "content-type") == ["text/plain; charset=utf-8"]
+    assert response(conn, 200) == File.read!("docs/llms.txt")
+  end
+
   test "GET /", %{conn: conn} do
     conn = get(conn, ~p"/")
     response = html_response(conn, 200)
