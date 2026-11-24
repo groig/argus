@@ -78,7 +78,7 @@ The project DSN key is printed to stdout when the seeds run.
 - [Production Runbook](docs/production.md)
 - [Backup and Recovery Playbook](docs/backup-recovery.md)
 - [Testing Guide](docs/testing.md)
-- [Agent API (llms.txt)](docs/llms.txt) - point your coding agent at this file to read issues from Argus
+- [Agent API (llms.txt)](docs/llms.txt) - point your coding agent at `https://<your-argus-host>/llms.txt` to read issues from Argus
 - [Contribution Guide](CONTRIBUTING.md)
 
 ## Contributing

@@ -50,6 +50,7 @@ RUN mix assets.setup
 
 COPY priv priv
 
+COPY docs/llms.txt docs/llms.txt
 COPY lib lib
 
 # Compile the release

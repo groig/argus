@@ -22,6 +22,10 @@ defmodule ArgusWeb.Router do
   end
 
   scope "/", ArgusWeb do
+    get "/llms.txt", PageController, :llms
+  end
+
+  scope "/", ArgusWeb do
     pipe_through :browser
 
     get "/", PageController, :home
