@@ -77,6 +77,7 @@ defmodule ArgusWeb.Router do
     pipe_through :agent_api
 
     get "/", AgentController, :index
+    get "/me", AgentController, :me
     get "/projects", AgentController, :projects
     get "/projects/:slug/issues", AgentController, :issues
     get "/projects/:slug/issues/:id", AgentController, :issue
