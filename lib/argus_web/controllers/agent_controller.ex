@@ -10,6 +10,7 @@ defmodule ArgusWeb.AgentController do
   use ArgusWeb, :controller
 
   alias Argus.Projects
+  alias Argus.Teams
   alias ArgusWeb.IssueText
 
   @issue_page %{default: 25, max: 100, full_default: 10, full_max: 25}
@@ -23,6 +24,7 @@ defmodule ArgusWeb.AgentController do
 
     ## Endpoints
 
+    - `GET #{url(~p"/api/v1/me")}` — who the token belongs to: email, name, role and teams
     - `GET #{url(~p"/api/v1/projects")}` — projects you can access
     - `GET #{url(~p"/api/v1/projects/:slug/issues")}` — issues of a project, newest activity first
       - `status`: `unresolved` (default), `resolved`, `ignored`, `all`
@@ -41,6 +43,29 @@ defmodule ArgusWeb.AgentController do
     - `GET #{url(~p"/api/v1/projects/:slug/issues/:id/occurrences/:occurrence_id")}` — full text of one occurrence
       - `frames`: `in_app` (default) or `all`
     """)
+  end
+
+  def me(conn, _params) do
+    user = conn.assigns.current_scope.user
+    # The teams the user is a member of; admins can also read every other team's projects.
+    teams = Teams.list_teams_for_user(%{user | role: :member})
+
+    markdown(conn, [
+      "# You",
+      Enum.join(
+        [
+          "Email: #{cell(user.email)}",
+          "Name: #{cell(user.name || "")}",
+          "Role: #{user.role}",
+          "Teams: #{if teams == [], do: "none", else: Enum.map_join(teams, ", ", &cell(&1.name))}"
+        ],
+        "\n"
+      ),
+      if(user.role == :admin,
+        do: "As an admin you can read every project.",
+        else: "You can read the projects of your teams."
+      )
+    ])
   end
 
   def projects(conn, _params) do

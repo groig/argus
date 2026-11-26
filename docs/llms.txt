@@ -22,6 +22,7 @@ The token has the same access as the user who created it: admins see every proje
 All endpoints are `GET` except resolving, which is `POST`. All responses are `text/markdown`. Every URL in a response is absolute, so you can request it as-is.
 
 - `/api/v1`: lists these endpoints and their parameters.
+- `/api/v1/me`: who the token belongs to, as `Email:`, `Name:`, `Role:` (`admin` or `member`) and `Teams:` lines (the teams the user is a member of, comma-separated, or `none`). Admins can also read projects outside their teams.
 - `/api/v1/projects`: projects you can access, as a table with name, slug, team, unresolved count, and an issues URL. You need the slug for everything else.
 - `/api/v1/projects/{slug}/issues`: issues in a project, most recently seen first, as a table with ID, title, level, status, event count, last seen, culprit, and a details URL.
   - `status`: `unresolved` (default), `resolved`, `ignored`, `all`

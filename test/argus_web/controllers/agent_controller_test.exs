@@ -48,6 +48,20 @@ defmodule ArgusWeb.AgentControllerTest do
     assert response_content_type(conn, :markdown) =~ "text/markdown"
     assert response(conn, 200) =~ "/api/v1/projects/:slug/issues"
     assert response(conn, 200) =~ "/api/v1/projects/:slug/issues/:id/ignore"
+    assert response(conn, 200) =~ "/api/v1/me"
+  end
+
+  test "me shows who the token belongs to", %{conn: conn, user: user} do
+    body = conn |> get(~p"/api/v1/me") |> response(200)
+
+    assert body =~ "Email: #{user.email}"
+    assert body =~ "Role: member"
+    assert body =~ ~r/^Teams: (?!none).+$/m
+    refute body =~ "every project"
+  end
+
+  test "me requires a token" do
+    assert build_conn() |> get(~p"/api/v1/me") |> response(401)
   end
 
   test "lists only projects the user can access", %{conn: conn, project: project} do
@@ -311,5 +325,21 @@ defmodule ArgusWeb.AgentControllerTest do
       |> get(~p"/api/v1/projects/#{project.slug}/issues")
 
     assert response(conn, 200) =~ "# Issues"
+  end
+
+  test "me lists an admin's own teams, not every team" do
+    admin = admin_fixture()
+    team_fixture(%{name: "Not a member"})
+    {:ok, {token, _}} = Accounts.create_api_token(admin, %{"name" => "admin"})
+
+    body =
+      build_conn()
+      |> put_req_header("authorization", "Bearer #{token}")
+      |> get(~p"/api/v1/me")
+      |> response(200)
+
+    assert body =~ "Role: admin"
+    assert body =~ "Teams: none"
+    assert body =~ "every project"
   end
 end
