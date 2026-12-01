@@ -1,6 +1,6 @@
 defmodule Argus.Retention do
   @moduledoc """
-  Periodically prunes old error occurrence samples.
+  Periodically prunes old error occurrence samples and inactive OAuth grants.
 
   Issues (`error_events`) and their `occurrence_count` are never touched; only
   individual samples in `error_occurrences` are deleted when they are older
@@ -22,6 +22,7 @@ defmodule Argus.Retention do
 
   require Logger
 
+  alias Argus.OAuth
   alias Argus.Repo
 
   @defaults [
@@ -104,6 +105,15 @@ defmodule Argus.Retention do
       end
     rescue
       error -> Logger.error("retention: pruning failed: #{Exception.message(error)}")
+    end
+
+    try do
+      case OAuth.prune_inactive_grants() do
+        0 -> :ok
+        deleted -> Logger.info("retention: pruned #{deleted} inactive OAuth grants")
+      end
+    rescue
+      error -> Logger.error("retention: OAuth pruning failed: #{Exception.message(error)}")
     end
 
     schedule(config[:interval_ms])
