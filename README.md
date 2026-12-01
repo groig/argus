@@ -68,7 +68,35 @@ The project DSN key is printed to stdout when the seeds run.
 - users, teams, projects, invitations, and issue assignment
 - admin user management that works without email: shareable invitation links, admin-set passwords, team assignment on creation
 - email notifications and optional webhooks for issue lifecycle and manual action events
-- Markdown API for coding agents, with personal API tokens: read, resolve, and ignore issues
+- Markdown API for coding agents, with personal API tokens and scoped OAuth access: read, resolve, and ignore issues
+
+## Connect Switchboard with OAuth
+
+1. Sign in to Argus as a global admin. Open **Admin → OAuth clients** and register a client named **Switchboard**.
+2. Enter `https://mcp.crinnotech.com/connections/argus/callback` as the redirect URI. If Switchboard uses a different host or callback path, register its actual HTTPS callback URL. Enter one URI per line. Argus compares the full string, including its path, query, and trailing slash.
+3. Copy the client ID and secret from the registration confirmation. Set `ARGUS_OAUTH_CLIENT_ID` and `ARGUS_OAUTH_CLIENT_SECRET` in the Switchboard deployment. Argus shows the secret once and stores its hash.
+
+### Provider endpoints
+
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /.well-known/oauth-authorization-server` | Discover the issuer, endpoints, grants, scopes, PKCE method, and client authentication methods. The issuer uses the configured Argus URL (`PHX_HOST` in production). |
+| `GET /oauth/authorize` | Send the browser here with `response_type=code`, `client_id`, `redirect_uri`, `state`, `code_challenge`, `code_challenge_method=S256`, and the desired space-separated `scope`. The user signs in and chooses **Permitir** or **Cancelar**. The callback receives the original `state` and Argus issuer (`iss`) with a `code` or `error`. Switchboard must verify the returned state. |
+| `POST /oauth/token` | Exchange an authorization code with `grant_type=authorization_code`, `code`, and `code_verifier`. When sent, `redirect_uri` must exactly match the authorization request. Renew with `grant_type=refresh_token` and `refresh_token`. Replace the stored refresh token after each successful renewal and serialize refreshes for each connection. |
+| `POST /oauth/revoke` | Send `token` with an access or refresh token to revoke its family. The endpoint returns `200` for an unknown or already revoked token. |
+
+Send token and revocation requests as `application/x-www-form-urlencoded` and authenticate with HTTP Basic (`client_secret_basic`) or with `client_id` and `client_secret` in the form (`client_secret_post`). The token endpoint allows 60 requests per minute per directly connected peer IP on each Argus instance and returns `429` with `Retry-After` at the limit.
+
+| Scope | `/api/v1` access |
+| --- | --- |
+| `errors:read` | Read projects, issues, occurrences, and the current account (`/me`). This is the default scope. |
+| `errors:write` | Resolve and ignore issues. Request both scopes for read and write access. |
+
+Send `Authorization: Bearer <access_token>` for API requests. Argus applies the user's existing project permissions and returns `403 insufficient_scope` if the token lacks the required scope. Personal API tokens retain their existing access. See the [agent API guide](docs/llms.txt) for the available operations.
+
+Authorization codes expire after **5 minutes** and can be exchanged once. Access tokens expire after **1 hour**. Refresh tokens expire after **30 days** and rotate on each use. Reusing a rotated refresh token revokes every credential in that family. Under **Settings → Aplicaciones conectadas**, a user can see each app's scopes and last use and revoke all their grants to the app.
+
+The provider follows the [OAuth 2.1 draft](https://datatracker.ietf.org/doc/draft-ietf-oauth-v2-1/) with [PKCE](https://www.rfc-editor.org/rfc/rfc7636), [server metadata](https://www.rfc-editor.org/rfc/rfc8414), and [token revocation](https://www.rfc-editor.org/rfc/rfc7009).
 
 ## Documentation
 
