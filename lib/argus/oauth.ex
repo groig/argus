@@ -20,7 +20,8 @@ defmodule Argus.OAuth do
 
   def scopes, do: @scopes
 
-  def access_token?(raw), do: String.starts_with?(raw, @access_prefix)
+  def access_token?(@access_prefix <> encoded), do: byte_size(encoded) == 43
+  def access_token?(_raw), do: false
 
   def parse_scopes(param, allowed \\ @scopes, default \\ ["errors:read"])
   def parse_scopes(param, _allowed, default) when param in [nil, ""], do: {:ok, default}
