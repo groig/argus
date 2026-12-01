@@ -2,8 +2,11 @@ defmodule ArgusWeb.AgentControllerTest do
   use ArgusWeb.ConnCase, async: true
 
   alias Argus.Accounts
+  alias Argus.Accounts.Scope
+  alias Argus.OAuth
 
   import Argus.AccountsFixtures
+  import Argus.OAuthFixtures
   import Argus.WorkspaceFixtures
 
   setup %{conn: conn} do
@@ -13,6 +16,81 @@ defmodule ArgusWeb.AgentControllerTest do
     conn = put_req_header(conn, "authorization", "Bearer #{token}")
     %{conn: conn, user: user, project: project}
   end
+
+  describe "OAuth access tokens" do
+    test "read scope preserves project permissions and cannot resolve or ignore", %{
+      user: user,
+      project: project
+    } do
+      scope = Scope.for_user(user)
+      {client, _secret} = oauth_client_fixture()
+      issue = issue_fixture(project)
+      other_project = project_fixture(team_fixture())
+      conn = bearer(oauth_tokens_fixture(scope, client, ["errors:read"]).access_token)
+      assert response(get(conn, ~p"/api/v1/projects/#{project.slug}/issues/#{issue.id}"), 200)
+      assert response(get(conn, ~p"/api/v1/projects/#{other_project.slug}/issues"), 404)
+      assert [%{last_used_at: %DateTime{}}] = OAuth.list_connected_apps(scope)
+
+      for path <- [
+            ~p"/api/v1/projects/#{project.slug}/issues/#{issue.id}/resolve",
+            ~p"/api/v1/projects/#{project.slug}/issues/#{issue.id}/ignore"
+          ] do
+        response = post(conn, path)
+
+        assert json_response(response, 403) == %{
+                 "error" => "insufficient_scope",
+                 "scope" => "errors:write"
+               }
+
+        assert get_resp_header(response, "www-authenticate") ==
+                 [~s(Bearer error="insufficient_scope", scope="errors:write")]
+
+        assert get_resp_header(response, "cache-control") == ["no-store"]
+      end
+
+      assert Argus.Projects.get_error_event(project, issue.id).status == :unresolved
+    end
+
+    test "write scope can resolve in the user's project and cannot read or bypass membership", %{
+      user: user,
+      project: project
+    } do
+      {client, _secret} = oauth_client_fixture()
+      scope = Scope.for_user(user)
+      issue = issue_fixture(project)
+      other_project = project_fixture(team_fixture())
+      other_issue = issue_fixture(other_project)
+      conn = bearer(oauth_tokens_fixture(scope, client, ["errors:write"]).access_token)
+
+      assert json_response(get(conn, ~p"/api/v1/me"), 403) ==
+               %{"error" => "insufficient_scope", "scope" => "errors:read"}
+
+      assert response(
+               post(
+                 conn,
+                 ~p"/api/v1/projects/#{other_project.slug}/issues/#{other_issue.id}/resolve"
+               ),
+               404
+             )
+
+      assert response(
+               post(conn, ~p"/api/v1/projects/#{project.slug}/issues/#{issue.id}/resolve"),
+               200
+             )
+
+      assert Argus.Projects.get_error_event(project, issue.id).status == :resolved
+
+      assert :ok = OAuth.revoke_connected_app(scope, client.id)
+
+      assert json_response(
+               post(conn, ~p"/api/v1/projects/#{project.slug}/issues/#{issue.id}/resolve"),
+               401
+             ) ==
+               %{"error" => "invalid_token"}
+    end
+  end
+
+  defp bearer(token), do: put_req_header(build_conn(), "authorization", "Bearer #{token}")
 
   describe "authentication" do
     test "rejects requests without a token" do

@@ -80,7 +80,7 @@ defmodule ArgusWeb.Router do
     post "/:project_id/envelope/", IngestController, :envelope
   end
 
-  # Markdown API for agents, authenticated with personal API tokens.
+  # Markdown API for agents, authenticated with personal or OAuth access tokens.
   scope "/api/v1", ArgusWeb do
     pipe_through :agent_api
 
