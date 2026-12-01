@@ -55,7 +55,10 @@ defmodule Argus.OAuth do
     end
   end
 
-  def get_client(id) when is_binary(id), do: Repo.get_by(Client, client_id: id)
+  def get_client("argus_oauth_client_" <> encoded = id) do
+    if Regex.match?(~r/\A[A-Za-z0-9_-]{43}\z/, encoded), do: Repo.get_by(Client, client_id: id)
+  end
+
   def get_client(_id), do: nil
 
   def authenticate_client(id, secret) when is_binary(id) and is_binary(secret) do

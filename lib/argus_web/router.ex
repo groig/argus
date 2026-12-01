@@ -60,7 +60,15 @@ defmodule ArgusWeb.Router do
       live "/admin", AdminLive.Index, :index
     end
 
+    get "/oauth/authorize", OAuthController, :authorize
+    post "/oauth/authorize", OAuthController, :decide
     post "/settings/password", UserSessionController, :update_password
+  end
+
+  scope "/", ArgusWeb do
+    get "/.well-known/oauth-authorization-server", OAuthController, :metadata
+    post "/oauth/token", OAuthController, :token
+    post "/oauth/revoke", OAuthController, :revoke
   end
 
   scope "/api", ArgusWeb do
