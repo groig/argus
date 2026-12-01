@@ -4,6 +4,10 @@ defmodule ArgusWeb.AdminLive.IndexTest do
   import Phoenix.LiveViewTest
 
   alias Argus.Accounts
+  alias Argus.Accounts.Scope
+  alias Argus.OAuth
+  alias Argus.OAuth.Client
+  alias Argus.Repo
 
   import Argus.AccountsFixtures
   import Swoosh.TestAssertions
@@ -44,6 +48,82 @@ defmodule ArgusWeb.AdminLive.IndexTest do
     assert has_element?(view, "#system-version")
     assert has_element?(view, "#system-app-version", to_string(Application.spec(:argus, :vsn)))
     assert has_element?(view, "#system-revision")
+  end
+
+  test "registers an OAuth client and displays the secret only after creation", %{conn: conn} do
+    conn = log_in_user(conn, admin_fixture())
+    {:ok, view, _html} = live(conn, ~p"/admin?tab=oauth")
+    refute has_element?(view, "#new-oauth-client")
+
+    oauth_form =
+      form(view, "#oauth-client-form",
+        oauth_client: %{
+          name: "Switchboard",
+          redirect_uris:
+            "https://switchboard.example/connections/argus/callback\nhttps://staging.example/argus"
+        }
+      )
+
+    result = render_submit(oauth_form)
+    assert has_element?(view, "#new-oauth-client")
+    doc = LazyHTML.from_fragment(result)
+
+    assert [client_id] =
+             doc
+             |> LazyHTML.query("#copy-oauth-client-id")
+             |> LazyHTML.attribute("data-copy-value")
+
+    assert [secret] =
+             doc
+             |> LazyHTML.query("#copy-oauth-client-secret")
+             |> LazyHTML.attribute("data-copy-value")
+
+    assert {:ok, %Client{name: "Switchboard"} = client} =
+             OAuth.authenticate_client(client_id, secret)
+
+    assert client.secret_hash == :crypto.hash(:sha256, secret)
+
+    assert client.redirect_uris == [
+             "https://switchboard.example/connections/argus/callback",
+             "https://staging.example/argus"
+           ]
+
+    assert {:ok, fresh_view, _html} = live(conn, ~p"/admin?tab=oauth")
+    refute has_element?(fresh_view, "#new-oauth-client")
+    render_click(element(view, "#dismiss-oauth-secret"))
+    refute has_element?(view, "#new-oauth-client")
+  end
+
+  test "rejects invalid callback registrations", %{conn: conn} do
+    admin = admin_fixture()
+    {:ok, view, _html} = conn |> log_in_user(admin) |> live(~p"/admin?tab=oauth")
+
+    render_submit(
+      form(view, "#oauth-client-form",
+        oauth_client: %{
+          name: "Switchboard",
+          redirect_uris: "https://client.example/callback#fragment"
+        }
+      )
+    )
+
+    refute has_element?(view, "#new-oauth-client")
+    assert has_element?(view, "#oauth-client-form", "use absolute HTTPS URLs")
+    assert Repo.aggregate(Client, :count) == 0
+  end
+
+  test "members and stale admin scopes cannot register OAuth clients", %{conn: conn} do
+    member = user_fixture()
+    admin = admin_fixture()
+    attrs = %{name: "Switchboard", redirect_uris: ["https://client.example/callback"]}
+
+    assert {:error, {:live_redirect, %{to: "/projects"}}} =
+             conn |> log_in_user(member) |> live(~p"/admin?tab=oauth")
+
+    assert {:error, :unauthorized} = OAuth.create_client(Scope.for_user(member), attrs)
+    assert {:ok, _demoted} = Accounts.update_user_role(admin, :member)
+    assert {:error, :unauthorized} = OAuth.create_client(Scope.for_user(admin), attrs)
+    assert Repo.aggregate(Client, :count) == 0
   end
 
   test "redirects members away from the admin panel", %{conn: conn} do

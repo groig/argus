@@ -3,6 +3,7 @@ defmodule ArgusWeb.UserLive.Settings do
 
   alias Argus.Accounts
   alias Argus.Accounts.Scope
+  alias Argus.OAuth
   alias ArgusWeb.AppShell
 
   @impl true
@@ -11,7 +12,7 @@ defmodule ArgusWeb.UserLive.Settings do
     <Layouts.app flash={@flash} current_scope={@current_scope} sidebar={@sidebar}>
       <.header>
         Your settings
-        <:subtitle>Update your profile, rotate your password, and manage API tokens.</:subtitle>
+        <:subtitle>Update your profile, rotate your password, and manage account access.</:subtitle>
       </.header>
 
       <div class="grid gap-6 xl:grid-cols-[1.1fr_0.9fr]">
@@ -156,6 +157,51 @@ defmodule ArgusWeb.UserLive.Settings do
           </div>
         </div>
       </section>
+
+      <section id="connected-apps" lang="es" class="mt-6 border border-zinc-200 bg-white p-6">
+        <h2 class="text-lg font-semibold text-zinc-950">Aplicaciones conectadas</h2>
+        <div
+          id="connected-app-list"
+          phx-update="stream"
+          class="mt-4 divide-y divide-zinc-100 border-t border-zinc-100"
+        >
+          <p id="connected-apps-empty" class="hidden py-4 text-sm text-zinc-500 only:block">
+            No hay aplicaciones conectadas.
+          </p>
+          <div
+            :for={{dom_id, app} <- @streams.connected_apps}
+            id={dom_id}
+            class="flex flex-wrap items-center justify-between gap-3 py-4"
+          >
+            <div class="min-w-0">
+              <p class="break-words text-sm font-medium text-zinc-900">{app.name}</p>
+              <div class="mt-1.5 flex flex-wrap gap-1.5">
+                <%= for scope <- app.scopes do %>
+                  <code class="rounded bg-zinc-100 px-1.5 py-0.5 text-xs text-zinc-700">{scope}</code>
+                <% end %>
+              </div>
+              <p class="mt-2 text-xs text-zinc-500">
+                <%= if app.last_used_at do %>
+                  Último uso {Calendar.strftime(app.last_used_at, "%Y-%m-%d %H:%M UTC")}
+                <% else %>
+                  Sin uso registrado
+                <% end %>
+              </p>
+            </div>
+            <.button
+              id={"revoke-#{dom_id}"}
+              type="button"
+              variant="ghost"
+              size="sm"
+              phx-click="revoke-connected-app"
+              phx-value-id={app.id}
+              data-confirm={"¿Revocar el acceso de #{app.name}?"}
+            >
+              Revocar
+            </.button>
+          </div>
+        </div>
+      </section>
     </Layouts.app>
     """
   end
@@ -178,7 +224,8 @@ defmodule ArgusWeb.UserLive.Settings do
      |> assign(:trigger_submit, false)
      |> assign(:new_api_token, nil)
      |> assign(:api_token_form, to_form(Accounts.change_api_token(), as: :api_token))
-     |> stream(:api_tokens, Accounts.list_api_tokens(user))}
+     |> stream(:api_tokens, Accounts.list_api_tokens(user))
+     |> stream(:connected_apps, OAuth.list_connected_apps(socket.assigns.current_scope))}
   end
 
   @impl true
@@ -256,6 +303,18 @@ defmodule ArgusWeb.UserLive.Settings do
       {:noreply, assign(socket, :trigger_submit, true)}
     else
       {:noreply, assign(socket, :password_form, to_form(changeset, as: :user))}
+    end
+  end
+
+  def handle_event("revoke-connected-app", %{"id" => id}, socket) when is_binary(id) do
+    with {id, ""} <- Integer.parse(id),
+         :ok <- OAuth.revoke_connected_app(socket.assigns.current_scope, id) do
+      {:noreply,
+       socket
+       |> stream_delete_by_dom_id(:connected_apps, "connected_apps-#{id}")
+       |> put_flash(:info, "Acceso revocado.")}
+    else
+      _ -> {:noreply, put_flash(socket, :error, "No se encontró una conexión activa.")}
     end
   end
 

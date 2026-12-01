@@ -2,8 +2,11 @@ defmodule ArgusWeb.UserLive.SettingsTest do
   use ArgusWeb.ConnCase, async: true
 
   alias Argus.Accounts
+  alias Argus.Accounts.Scope
+  alias Argus.OAuth
 
   import Argus.AccountsFixtures
+  import Argus.OAuthFixtures
   import Phoenix.LiveViewTest
 
   describe "settings page" do
@@ -26,6 +29,37 @@ defmodule ArgusWeb.UserLive.SettingsTest do
       assert path == ~p"/login"
       assert %{"error" => "You must log in to access this page."} = flash
     end
+  end
+
+  test "lists scopes and last use, then revokes every family for the selected app", %{conn: conn} do
+    user = user_fixture()
+    scope = Scope.for_user(user)
+    other_scope = Scope.for_user(user_fixture())
+    {client, _} = oauth_client_fixture()
+    {other_client, _} = oauth_client_fixture(%{name: "Other app"})
+
+    read = oauth_tokens_fixture(scope, client, ["errors:read"])
+    write = oauth_tokens_fixture(scope, client, ["errors:write"])
+    other_user = oauth_tokens_fixture(other_scope, client, ["errors:read"])
+    other_app = oauth_tokens_fixture(scope, other_client, ["errors:read"])
+    assert {_, _, grant_id} = OAuth.authenticate_access(read.access_token)
+    OAuth.record_api_use(grant_id)
+
+    {:ok, view, _} = conn |> log_in_user(user) |> live(~p"/settings")
+    row = "#connected_apps-#{client.id}"
+    assert has_element?(view, row, "Switchboard")
+    assert has_element?(view, "#{row} code", "errors:read")
+    assert has_element?(view, "#{row} code", "errors:write")
+    assert has_element?(view, row, "Último uso")
+
+    view |> element("#revoke-connected_apps-#{client.id}") |> render_click()
+    refute has_element?(view, row)
+    assert has_element?(view, "#connected_apps-#{other_client.id}")
+    refute OAuth.authenticate_access(read.access_token)
+    refute OAuth.authenticate_access(write.access_token)
+    assert {:error, :invalid_grant} = OAuth.refresh(client, read.refresh_token, nil)
+    assert OAuth.authenticate_access(other_user.access_token)
+    assert OAuth.authenticate_access(other_app.access_token)
   end
 
   describe "profile form" do
