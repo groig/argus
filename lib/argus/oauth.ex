@@ -36,6 +36,8 @@ defmodule Argus.OAuth do
 
   def parse_scopes(_param, _allowed, _default), do: {:error, :invalid_scope}
 
+  def change_client, do: Client.changeset(%Client{}, %{})
+
   def create_client(%Scope{user: %User{role: :admin, id: id}}, attrs) do
     Repo.transact(fn ->
       case Repo.one(from u in User, where: u.id == ^id and u.role == :admin, lock: "FOR SHARE") do

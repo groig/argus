@@ -4,6 +4,7 @@ defmodule ArgusWeb.AdminLive.Index do
   alias Argus.Accounts
   alias Argus.Accounts.{Scope, User}
   alias Argus.Mailer
+  alias Argus.OAuth
   alias Argus.Projects
   alias Argus.Teams
   alias Argus.Teams.Team
@@ -52,6 +53,9 @@ defmodule ArgusWeb.AdminLive.Index do
           </.link>
           <.link patch={~p"/admin?tab=system"} class={tab_class(@tab == "system")}>
             System
+          </.link>
+          <.link patch={~p"/admin?tab=oauth"} class={tab_class(@tab == "oauth")}>
+            OAuth clients
           </.link>
         </div>
 
@@ -220,6 +224,68 @@ defmodule ArgusWeb.AdminLive.Index do
                 </div>
               </section>
             </div>
+          <% end %>
+
+          <%= if @tab == "oauth" do %>
+            <section id="admin-oauth-clients" class="max-w-xl space-y-5">
+              <h2 class="text-lg font-semibold tracking-tight text-zinc-950">
+                Register an OAuth client
+              </h2>
+
+              <div
+                :if={@new_oauth_client}
+                id="new-oauth-client"
+                class="space-y-3 rounded-md border border-emerald-200 bg-emerald-50/60 p-4"
+              >
+                <p class="text-sm font-medium text-emerald-950">
+                  Copy the client ID and secret now. The secret is shown only here after registration.
+                </p>
+                <p class="text-xs font-semibold text-emerald-950">Client ID</p>
+                <.copy_to_clipboard
+                  id="copy-oauth-client-id"
+                  value={@new_oauth_client.id}
+                  toast_message="Client ID copied"
+                  class="bg-white"
+                />
+                <p class="text-xs font-semibold text-emerald-950">Client secret</p>
+                <.copy_to_clipboard
+                  id="copy-oauth-client-secret"
+                  value={@new_oauth_client.secret}
+                  toast_message="Client secret copied"
+                  class="bg-white"
+                />
+                <.button
+                  id="dismiss-oauth-secret"
+                  type="button"
+                  variant="ghost"
+                  phx-click="dismiss-oauth-secret"
+                >
+                  Done
+                </.button>
+              </div>
+
+              <.form
+                for={@oauth_client_form}
+                id="oauth-client-form"
+                phx-submit="create-oauth-client"
+                class="space-y-4"
+              >
+                <.input field={@oauth_client_form[:name]} label="Client name" required />
+                <.input
+                  field={@oauth_client_form[:redirect_uris]}
+                  value={@oauth_redirect_uris}
+                  type="textarea"
+                  label="Redirect URIs"
+                  placeholder="https://client.example.com/oauth/callback"
+                  aria-describedby="oauth-redirect-help"
+                  required
+                />
+                <p id="oauth-redirect-help" class="text-xs text-zinc-500">
+                  Enter one HTTPS callback per line. Argus matches each URI exactly.
+                </p>
+                <.button id="create-oauth-client">Create client</.button>
+              </.form>
+            </section>
           <% end %>
         </div>
       </section>
@@ -769,6 +835,8 @@ defmodule ArgusWeb.AdminLive.Index do
        |> assign(:team_modal_open, false)
        |> assign(:user_modal_open, false)
        |> assign(:selected_user_id, nil)
+       |> assign(:new_oauth_client, nil)
+       |> reset_oauth_client_form()
        |> attach_hook(:require_current_admin, :handle_event, &require_current_admin/3)
        |> assign_forms()
        |> load_data()}
@@ -798,10 +866,47 @@ defmodule ArgusWeb.AdminLive.Index do
 
   @impl true
   def handle_params(params, _uri, socket) do
-    {:noreply, assign(socket, :tab, normalize_tab(params["tab"]))}
+    {:noreply, assign(socket, tab: normalize_tab(params["tab"]), new_oauth_client: nil)}
   end
 
   @impl true
+  def handle_event(
+        "create-oauth-client",
+        %{"oauth_client" => %{"name" => name, "redirect_uris" => uris}},
+        socket
+      )
+      when is_binary(name) and is_binary(uris) do
+    redirect_uris =
+      uris |> String.split(~r/\R/) |> Enum.map(&String.trim/1) |> Enum.reject(&(&1 == ""))
+
+    case OAuth.create_client(socket.assigns.current_scope, %{
+           name: name,
+           redirect_uris: redirect_uris
+         }) do
+      {:ok, {client, secret}} ->
+        {:noreply,
+         socket
+         |> reset_oauth_client_form()
+         |> assign(:new_oauth_client, %{id: client.client_id, secret: secret})}
+
+      {:error, %Ecto.Changeset{} = changeset} ->
+        {:noreply,
+         assign(socket,
+           new_oauth_client: nil,
+           oauth_redirect_uris: uris,
+           oauth_client_form: to_form(changeset, as: :oauth_client)
+         )}
+
+      {:error, :unauthorized} ->
+        {:noreply,
+         push_navigate(socket, to: UserAuth.signed_in_path(socket.assigns.current_scope.user))}
+    end
+  end
+
+  def handle_event("dismiss-oauth-secret", _params, socket) do
+    {:noreply, assign(socket, :new_oauth_client, nil)}
+  end
+
   def handle_event("open-modal", %{"modal" => "add-user"}, socket) do
     {:noreply, socket |> reset_add_user() |> assign(:add_user_modal_open, true)}
   end
@@ -1254,7 +1359,14 @@ defmodule ArgusWeb.AdminLive.Index do
     end
   end
 
-  defp normalize_tab(tab) when tab in ~w(users teams projects system), do: tab
+  defp reset_oauth_client_form(socket) do
+    assign(socket,
+      oauth_client_form: to_form(OAuth.change_client(), as: :oauth_client),
+      oauth_redirect_uris: ""
+    )
+  end
+
+  defp normalize_tab(tab) when tab in ~w(users teams projects system oauth), do: tab
   defp normalize_tab(_), do: "users"
 
   defp system_version do
