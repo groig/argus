@@ -1,0 +1,39 @@
+<Layouts.app flash={@flash} current_scope={@current_scope}>
+  <section
+    id="oauth-consent"
+    lang="es"
+    class="rounded-lg border border-zinc-200 bg-white p-6 shadow-sm sm:p-8"
+  >
+    <h1 class="text-xl font-semibold tracking-tight text-zinc-950">Conectar con Argus</h1>
+    <p class="mt-2 text-sm leading-6 text-zinc-600">
+      <strong class="break-words text-zinc-900">{@client.name}</strong>
+      solicita acceso a Argus con la cuenta <strong class="break-words text-zinc-900">{@current_scope.user.email}</strong>.
+    </p>
+
+    <ul id="oauth-scopes" class="mt-5 divide-y divide-zinc-200 rounded-md bg-zinc-50 px-4">
+      <%= for scope <- @scopes do %>
+        <li class="flex items-start gap-3 py-3">
+          <.icon name="hero-check-mini" class="mt-0.5 size-4 shrink-0 text-zinc-500" />
+          <div>
+            <p class="text-sm text-zinc-800">{scope_label(scope)}</p>
+            <code class="text-xs text-zinc-500">{scope}</code>
+          </div>
+        </li>
+      <% end %>
+    </ul>
+
+    <.form
+      for={@form}
+      id="oauth-consent-form"
+      action={~p"/oauth/authorize"}
+      method="post"
+      class="mt-6 flex flex-wrap justify-end gap-2"
+    >
+      <.input type="hidden" field={@form[:consent]} />
+      <.button id="oauth-deny" type="submit" name="decision" value="deny" variant="secondary">
+        Cancelar
+      </.button>
+      <.button id="oauth-allow" type="submit" name="decision" value="allow">Permitir</.button>
+    </.form>
+  </section>
+</Layouts.app>
