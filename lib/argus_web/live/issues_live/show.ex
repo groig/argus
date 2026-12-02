@@ -706,6 +706,13 @@ defmodule ArgusWeb.IssuesLive.Show do
   end
 
   @impl true
+  def handle_info({:error_events_updated, ids}, socket) do
+    case Enum.find(ids, &(&1 == socket.assigns.issue.id)) do
+      nil -> {:noreply, socket}
+      id -> handle_info({:error_event_updated, %{id: id}}, socket)
+    end
+  end
+
   def handle_info({:error_event_updated, error_event}, socket) do
     if error_event.id == socket.assigns.issue.id do
       {:noreply,

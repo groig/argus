@@ -334,6 +334,10 @@ defmodule ArgusWeb.IssuesLive.Index do
     {:noreply, reload_issues(socket)}
   end
 
+  def handle_info({:error_events_updated, _ids}, socket) do
+    {:noreply, reload_issues(socket)}
+  end
+
   defp reload_issues(socket) do
     filters = socket.assigns.filter_form.params || normalize_filters(%{})
     issues = Projects.list_error_events(socket.assigns.project, filters)

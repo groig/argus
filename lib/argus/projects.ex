@@ -520,14 +520,15 @@ defmodule Argus.Projects do
   and/or `:ids` (issue ids). With both, an issue must match both.
 
   Options: `:actor`, `:limit` (default 1000), `:dry_run` (default `false`: nothing changes, the
-  result shows what would). The update runs in one transaction; afterwards each resolved issue is
-  broadcast and notified exactly as `update_error_event_status/3` does, and it reopens when a new
-  event arrives.
+  result shows what would). The update runs in one transaction. Afterwards open issue pages get one
+  `{:error_events_updated, ids}` message. Notifications: when `:last_seen_before` is given, one
+  summary (email + project webhook) for the whole call; with `:ids` only, one notification per
+  issue, as `update_error_event_status/3` sends. A resolved issue reopens when a new event arrives.
 
   Returns `{:ok, %{issues: issues, remaining: count}}`: the issues resolved (or that would be),
   ordered by last event, and how many more matched over the limit.
   """
-  def resolve_matching_issues(%Project{id: project_id}, criteria, opts \\ []) do
+  def resolve_matching_issues(%Project{id: project_id} = project, criteria, opts \\ []) do
     limit = Keyword.get(opts, :limit, 1000)
     dry_run? = Keyword.get(opts, :dry_run, false)
 
@@ -569,22 +570,47 @@ defmodule Argus.Projects do
 
     issues = Repo.preload(issues, [:project, :assignee])
 
-    unless dry_run? do
-      Enum.each(issues, fn error_event ->
-        broadcast_issue({:error_event_updated, error_event})
+    if not dry_run? and issues != [] do
+      # One message for open issue pages instead of one list reload per issue.
+      Phoenix.PubSub.broadcast(
+        Argus.PubSub,
+        issue_topic(project_id),
+        {:error_events_updated, Enum.map(issues, & &1.id)}
+      )
 
-        maybe_notify_issue(
-          error_event,
-          :resolved,
-          notification_opts(opts,
-            change: %{field: :status, from: :unresolved, to: :resolved},
-            status_change: %{from: :unresolved, to: :resolved}
-          )
-        )
-      end)
+      notify_resolved_issues(project, issues, remaining, criteria, opts)
     end
 
     {:ok, %{issues: issues, remaining: remaining}}
+  end
+
+  # Resolving by date clears stale issues, often many at once: one summary instead of a
+  # notification per issue. Picking issues by id notifies each one, like resolving it by hand.
+  defp notify_resolved_issues(
+         project,
+         issues,
+         remaining,
+         %{last_seen_before: %DateTime{} = before},
+         opts
+       ) do
+    IssueNotifier.notify_bulk_resolved_async(
+      project,
+      issues,
+      Keyword.take(opts, [:actor, :sync?]) ++ [last_seen_before: before, remaining: remaining]
+    )
+  end
+
+  defp notify_resolved_issues(_project, issues, _remaining, _criteria, opts) do
+    Enum.each(issues, fn error_event ->
+      maybe_notify_issue(
+        error_event,
+        :resolved,
+        notification_opts(opts,
+          change: %{field: :status, from: :unresolved, to: :resolved},
+          status_change: %{from: :unresolved, to: :resolved}
+        )
+      )
+    end)
   end
 
   defp maybe_last_seen_before(query, nil), do: query
