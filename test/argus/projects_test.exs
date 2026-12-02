@@ -212,6 +212,64 @@ defmodule Argus.ProjectsTest do
     end
   end
 
+  describe "resolve_matching_issues/3" do
+    test "caps each call, oldest first, and reports what remains" do
+      %{project: project} = workspace_fixture()
+      now = DateTime.utc_now(:second)
+
+      issues =
+        for days <- [30, 20, 10] do
+          issue_fixture(project, %{
+            fingerprint: "fp-#{days}",
+            last_seen_at: DateTime.add(now, -days, :day)
+          })
+        end
+
+      before = DateTime.add(now, -5, :day)
+
+      assert {:ok, %{issues: [first, second], remaining: 1}} =
+               Projects.resolve_matching_issues(project, %{last_seen_before: before}, limit: 2)
+
+      assert [first.id, second.id] == issues |> Enum.take(2) |> Enum.map(& &1.id)
+      assert first.status == :resolved
+
+      assert {:ok, %{issues: [third], remaining: 0}} =
+               Projects.resolve_matching_issues(project, %{last_seen_before: before}, limit: 2)
+
+      assert third.id == List.last(issues).id
+      assert Enum.all?(issues, &(Repo.reload!(&1).status == :resolved))
+    end
+
+    test "a bulk-resolved issue reopens when a new event arrives" do
+      %{project: project} = workspace_fixture()
+      first_seen_at = ~U[2026-03-28 22:00:00Z]
+      reopened_at = ~U[2026-03-29 08:00:00Z]
+
+      {:ok, %{issue: issue}} =
+        Projects.upsert_issue_and_occurrence(
+          project,
+          issue_attrs(first_seen_at),
+          occurrence_attrs("evt-bulk-1", first_seen_at)
+        )
+
+      assert {:ok, %{issues: [%{id: id, status: :resolved}], remaining: 0}} =
+               Projects.resolve_matching_issues(project, %{ids: [issue.id]})
+
+      assert id == issue.id
+      assert Repo.reload!(issue).status == :resolved
+
+      {:ok, %{issue: reopened, disposition: :reopened}} =
+        Projects.upsert_issue_and_occurrence(
+          project,
+          issue_attrs(reopened_at),
+          occurrence_attrs("evt-bulk-2", reopened_at)
+        )
+
+      assert reopened.id == issue.id
+      assert reopened.status == :unresolved
+    end
+  end
+
   defp issue_attrs(timestamp) do
     %{
       fingerprint: "RuntimeError|boom|billing.jobs.sync",

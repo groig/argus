@@ -15,12 +15,15 @@ defmodule ArgusWeb.AgentController do
 
   @issue_page %{default: 25, max: 100, full_default: 10, full_max: 25}
   @occurrence_page %{default: 20, max: 100, full_default: 5, full_max: 20}
+  @bulk_resolve_limit 1000
+  @bulk_resolve_max_ids 500
+  @bulk_resolve_sample 20
 
   def index(conn, _params) do
     markdown(conn, """
     # Argus agent API
 
-    Every response is Markdown. Authenticate with `Authorization: Bearer <token>`. Everything is read-only except resolving or ignoring an issue.
+    Every response is Markdown. Authenticate with `Authorization: Bearer <token>`. Everything is read-only except resolving or ignoring issues.
 
     ## Endpoints
 
@@ -35,6 +38,11 @@ defmodule ArgusWeb.AgentController do
     - `GET #{url(~p"/api/v1/projects/:slug/issues/:id")}` — full issue text with the latest occurrence, same as the "Copy issue" button
       - `frames`: `in_app` (default) or `all`
     - `POST #{url(~p"/api/v1/projects/:slug/issues/:id/resolve")}` — mark an issue as resolved; it reopens if it happens again
+    - `POST #{url(~p"/api/v1/projects/:slug/issues/resolve")}` — resolve many unresolved issues at once (JSON body); resolved and ignored issues are not touched, and each one reopens if it happens again
+      - `last_seen_before`: ISO 8601 date or datetime (UTC if no offset), at least 1 day ago; resolves issues whose last event is older
+      - `ids`: list of issue ids (max #{@bulk_resolve_max_ids}); with `last_seen_before` too, an issue must match both
+      - `dry_run`: `true` shows what would be resolved without changing anything (default `false`)
+      - at most #{@bulk_resolve_limit} issues per call, oldest activity first; `Remaining:` says how many more matched
     - `POST #{url(~p"/api/v1/projects/:slug/issues/:id/ignore")}` — mark an issue as ignored; it stays ignored if it happens again
     - `GET #{url(~p"/api/v1/projects/:slug/issues/:id/occurrences")}` — occurrences of an issue, newest first
       - `page`, `per_page` (default #{@occurrence_page.default}, max #{@occurrence_page.max})
@@ -177,6 +185,51 @@ defmodule ArgusWeb.AgentController do
     end
   end
 
+  def bulk_resolve(conn, %{"slug" => slug} = params) do
+    with {:ok, project} <- fetch_project(conn, slug),
+         {:ok, criteria} <- bulk_criteria(params),
+         {:ok, dry_run?} <- parse_dry_run(Map.get(params, "dry_run")) do
+      {:ok, %{issues: issues, remaining: remaining}} =
+        Projects.resolve_matching_issues(project, criteria,
+          actor: conn.assigns.current_scope.user,
+          dry_run: dry_run?,
+          limit: @bulk_resolve_limit
+        )
+
+      matched = length(issues)
+      skipped_ids = skipped_ids(criteria, issues)
+
+      markdown(conn, [
+        if(dry_run?, do: "# Dry run: issues that would be resolved", else: "# Issues resolved"),
+        Enum.join(
+          [
+            "Project: #{cell(project.name)} (`#{project.slug}`)",
+            "Selection: #{selection_text(criteria)}",
+            "Dry run: #{if dry_run?, do: "yes", else: "no"}",
+            "Matched: #{matched}",
+            "Resolved: #{if dry_run?, do: 0, else: matched}",
+            "Remaining: #{remaining}"
+          ] ++
+            if(skipped_ids == nil,
+              do: [],
+              else: [
+                "Skipped ids: #{if skipped_ids == [], do: "none", else: Enum.join(skipped_ids, ", ")}"
+              ]
+            ),
+          "\n"
+        ),
+        bulk_resolve_note(dry_run?, matched, remaining, skipped_ids),
+        if(issues == [],
+          do: "No unresolved issues match.",
+          else: bulk_sample_table(project, issues)
+        )
+      ])
+    else
+      {:error, %Plug.Conn{} = conn} -> conn
+      {:bad_request, message} -> bad_request(conn, message)
+    end
+  end
+
   def ignore(conn, %{"slug" => slug, "id" => id}) do
     with {:ok, project} <- fetch_project(conn, slug),
          {:ok, issue} <- fetch_issue(project, id),
@@ -253,6 +306,157 @@ defmodule ArgusWeb.AgentController do
       :issue_not_found -> not_found(conn, "Issue not found.")
       _ -> not_found(conn, "Occurrence not found.")
     end
+  end
+
+  defp bulk_criteria(params) do
+    with {:ok, before} <- parse_last_seen_before(Map.get(params, "last_seen_before")),
+         {:ok, ids} <- parse_ids(Map.get(params, "ids")) do
+      if before == nil and ids == nil do
+        {:bad_request,
+         "Send `last_seen_before` (ISO 8601 date or datetime) and/or `ids` (list of issue ids)."}
+      else
+        {:ok, %{last_seen_before: before, ids: ids}}
+      end
+    end
+  end
+
+  defp parse_last_seen_before(value) when value in [nil, ""], do: {:ok, nil}
+
+  defp parse_last_seen_before(value) when is_binary(value) do
+    case parse_datetime(String.trim(value)) do
+      {:ok, before} ->
+        now = DateTime.utc_now(:second)
+
+        cond do
+          DateTime.after?(before, now) ->
+            {:bad_request, "`last_seen_before` is in the future. Nothing was resolved."}
+
+          DateTime.after?(before, DateTime.add(now, -1, :day)) ->
+            {:bad_request,
+             "`last_seen_before` must be at least 1 day ago, to avoid resolving issues that are " <>
+               "still firing. Nothing was resolved."}
+
+          true ->
+            {:ok, before}
+        end
+
+      :error ->
+        {:bad_request,
+         "`last_seen_before` must be an ISO 8601 date or datetime, e.g. `2026-11-18` or " <>
+           "`2026-11-18T00:00:00Z`."}
+    end
+  end
+
+  defp parse_last_seen_before(_value),
+    do: {:bad_request, "`last_seen_before` must be an ISO 8601 date or datetime string."}
+
+  # Datetimes without an offset and plain dates (midnight) are read as UTC.
+  defp parse_datetime(value) do
+    with {:error, _} <- DateTime.from_iso8601(value),
+         {:error, _} <- naive_as_utc(value),
+         {:error, _} <- date_as_utc(value) do
+      :error
+    else
+      {:ok, %DateTime{} = datetime, _offset} -> {:ok, DateTime.truncate(datetime, :second)}
+      {:ok, %DateTime{} = datetime} -> {:ok, datetime}
+    end
+  end
+
+  defp naive_as_utc(value) do
+    with {:ok, naive} <- NaiveDateTime.from_iso8601(value) do
+      {:ok, naive |> DateTime.from_naive!("Etc/UTC") |> DateTime.truncate(:second)}
+    end
+  end
+
+  defp date_as_utc(value) do
+    with {:ok, date} <- Date.from_iso8601(value) do
+      DateTime.new(date, ~T[00:00:00], "Etc/UTC")
+    end
+  end
+
+  defp parse_ids(nil), do: {:ok, nil}
+
+  defp parse_ids([]), do: {:bad_request, "`ids` is empty."}
+
+  defp parse_ids(ids) when is_list(ids) and length(ids) > @bulk_resolve_max_ids,
+    do: {:bad_request, "`ids` takes at most #{@bulk_resolve_max_ids} ids per call."}
+
+  defp parse_ids(ids) when is_list(ids) do
+    parsed = Enum.map(ids, &parse_bulk_id/1)
+
+    if Enum.all?(parsed, &is_integer/1),
+      do: {:ok, Enum.uniq(parsed)},
+      else: {:bad_request, "`ids` must be a list of positive integer issue ids."}
+  end
+
+  defp parse_ids(_ids),
+    do: {:bad_request, "`ids` must be a list of positive integer issue ids."}
+
+  defp parse_bulk_id(id) when is_integer(id) and id > 0, do: id
+
+  defp parse_bulk_id(id) when is_binary(id) do
+    case parse_id(id) do
+      {:ok, int} -> int
+      :error -> nil
+    end
+  end
+
+  defp parse_bulk_id(_id), do: nil
+
+  defp parse_dry_run(value) when value in [nil, false, "false", "0"], do: {:ok, false}
+  defp parse_dry_run(value) when value in [true, "true", "1"], do: {:ok, true}
+  defp parse_dry_run(_value), do: {:bad_request, "`dry_run` must be `true` or `false`."}
+
+  defp selection_text(%{last_seen_before: before, ids: ids}) do
+    [
+      "unresolved issues",
+      before && "last seen before #{IssueText.format_datetime(before)}",
+      ids && "#{if before, do: "and ", else: ""}among #{length(ids)} given ids"
+    ]
+    |> Enum.filter(& &1)
+    |> Enum.join(" ")
+  end
+
+  defp skipped_ids(%{ids: nil}, _issues), do: nil
+
+  defp skipped_ids(%{ids: ids}, issues) do
+    matched = MapSet.new(issues, & &1.id)
+    Enum.reject(ids, &MapSet.member?(matched, &1))
+  end
+
+  defp bulk_resolve_note(dry_run?, matched, remaining, skipped_ids) do
+    [
+      if(dry_run?,
+        do:
+          "Nothing was changed. Send the same request without `dry_run` to resolve these #{matched}.",
+        else: "Resolved issues reopen automatically if a new event arrives."
+      ),
+      remaining > 0 &&
+        "#{remaining} more matching issues are over the limit of #{@bulk_resolve_limit} per call; " <>
+          "call again to continue.",
+      skipped_ids not in [nil, []] &&
+        "Skipped ids are not in this project, not unresolved, or don't match `last_seen_before`."
+    ]
+    |> Enum.filter(& &1)
+    |> Enum.join("\n")
+  end
+
+  defp bulk_sample_table(project, issues) do
+    rows =
+      issues
+      |> Enum.take(@bulk_resolve_sample)
+      |> Enum.map(fn issue ->
+        "| #{issue.id} | #{cell(issue.title)} | #{IssueText.format_datetime(issue.last_seen_at)} | " <>
+          "#{url(~p"/api/v1/projects/#{project.slug}/issues/#{issue.id}")} |"
+      end)
+
+    more = length(issues) - @bulk_resolve_sample
+
+    Enum.join(
+      ["| ID | Title | Last seen | Details |", "|---|---|---|---|" | rows] ++
+        if(more > 0, do: ["", "… and #{more} more."], else: []),
+      "\n"
+    )
   end
 
   defp fetch_project(conn, slug) do
@@ -352,6 +556,12 @@ defmodule ArgusWeb.AgentController do
     conn
     |> put_resp_content_type("text/markdown")
     |> send_resp(:unprocessable_entity, "# Not updated\n\n#{message}\n")
+  end
+
+  defp bad_request(conn, message) do
+    conn
+    |> put_resp_content_type("text/markdown")
+    |> send_resp(:bad_request, "# Bad request\n\n#{message}\n")
   end
 
   # Keeps table rows intact when values contain pipes or newlines.

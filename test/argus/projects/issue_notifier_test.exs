@@ -378,6 +378,51 @@ defmodule Argus.Projects.IssueNotifierTest do
     refute_receive {:webhook_request, _payload}
   end
 
+  test "resolving matching issues notifies like resolving one by one" do
+    %{user: actor, project: project} = workspace_fixture()
+    issue = insert_issue(project)
+    ignored = insert_issue(project, fingerprint: "RuntimeError|ignored|billing.jobs.sync")
+    {:ok, _ignored} = Projects.update_error_event_status(ignored, :ignored)
+    flush_emails()
+
+    project = configure_webhook!(project, lifecycle_template())
+    test_pid = self()
+
+    Req.Test.stub(Argus.IssueWebhookStub, fn conn ->
+      {:ok, body, conn} = Plug.Conn.read_body(conn)
+      send(test_pid, {:webhook_request, Jason.decode!(body)})
+      Req.Test.json(conn, %{"ok" => true})
+    end)
+
+    assert {:ok, %{issues: [_], remaining: 0}} =
+             Projects.resolve_matching_issues(project, %{ids: [issue.id, ignored.id]},
+               dry_run: true,
+               actor: actor,
+               sync?: true
+             )
+
+    refute_receive {:webhook_request, _payload}
+
+    assert {:ok, %{issues: [_], remaining: 0}} =
+             Projects.resolve_matching_issues(project, %{ids: [issue.id, ignored.id]},
+               actor: actor,
+               sync?: true
+             )
+
+    assert_email_sent(fn email ->
+      email.to == [{actor.name, actor.email}] and email.subject =~ "Issue resolved"
+    end)
+
+    assert_receive {:webhook_request, payload}
+    assert payload["event"] == "issue_resolved"
+    assert payload["issue_id"] == issue.id
+    assert payload["actor_email"] == actor.email
+    assert payload["change_from"] == "unresolved"
+    assert payload["change_to"] == "resolved"
+
+    refute_receive {:webhook_request, _payload}
+  end
+
   test "does not post a webhook when the project has no webhook configured" do
     %{project: project} = workspace_fixture()
     issue = insert_issue(project)

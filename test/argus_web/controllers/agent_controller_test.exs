@@ -332,6 +332,199 @@ defmodule ArgusWeb.AgentControllerTest do
     end
   end
 
+  describe "bulk resolve" do
+    defp days_ago(days), do: DateTime.add(DateTime.utc_now(:second), -days, :day)
+
+    defp stale_issue(project, name, attrs \\ %{}) do
+      issue_fixture(
+        project,
+        Map.merge(
+          %{fingerprint: "fp-#{name}", title: "Error #{name}", last_seen_at: days_ago(20)},
+          attrs
+        )
+      )
+    end
+
+    defp bulk_resolve(conn, project, body) do
+      conn
+      |> put_req_header("content-type", "application/json")
+      |> post(~p"/api/v1/projects/#{project.slug}/issues/resolve", Jason.encode!(body))
+    end
+
+    defp issue_status(issue), do: Argus.Repo.reload!(issue).status
+
+    test "dry run reports what would be resolved without changing anything", %{
+      conn: conn,
+      project: project
+    } do
+      old = stale_issue(project, "old")
+      older = stale_issue(project, "older", %{last_seen_at: days_ago(30)})
+      recent = stale_issue(project, "recent", %{last_seen_at: days_ago(2)})
+
+      body =
+        conn
+        |> bulk_resolve(project, %{last_seen_before: days_ago(14), dry_run: true})
+        |> response(200)
+
+      assert body =~ "# Dry run"
+      assert body =~ "Dry run: yes"
+      assert body =~ "Matched: 2"
+      assert body =~ "Resolved: 0"
+      assert body =~ "Remaining: 0"
+      assert body =~ "| #{older.id} | Error older |"
+      assert body =~ "| #{old.id} | Error old |"
+      refute body =~ "Error recent"
+      # Oldest activity first.
+      assert :binary.match(body, "Error older") < :binary.match(body, "Error old |")
+
+      assert Enum.map([old, older, recent], &issue_status/1) == [
+               :unresolved,
+               :unresolved,
+               :unresolved
+             ]
+    end
+
+    test "resolves unresolved issues last seen before a date", %{conn: conn, project: project} do
+      old = stale_issue(project, "old")
+      recent = stale_issue(project, "recent", %{last_seen_at: days_ago(2)})
+      ignored = stale_issue(project, "ignored", %{status: :ignored})
+      already = stale_issue(project, "already", %{status: :resolved})
+
+      body =
+        conn
+        |> bulk_resolve(project, %{last_seen_before: Date.to_iso8601(Date.utc_today())})
+        |> response(400)
+
+      assert body =~ "at least 1 day ago"
+
+      cutoff = days_ago(14) |> DateTime.to_date() |> Date.to_iso8601()
+      body = conn |> bulk_resolve(project, %{last_seen_before: cutoff}) |> response(200)
+
+      assert body =~ "# Issues resolved"
+      assert body =~ "Matched: 1"
+      assert body =~ "Resolved: 1"
+      assert body =~ "reopen automatically"
+      refute body =~ "Skipped ids"
+      assert issue_status(old) == :resolved
+      assert issue_status(recent) == :unresolved
+      assert issue_status(ignored) == :ignored
+      assert issue_status(already) == :resolved
+    end
+
+    test "resolves exactly the given ids and lists the skipped ones", %{
+      conn: conn,
+      project: project
+    } do
+      one = stale_issue(project, "one", %{last_seen_at: days_ago(0)})
+      two = stale_issue(project, "two")
+      untouched = stale_issue(project, "untouched")
+      ignored = stale_issue(project, "ignored", %{status: :ignored})
+      foreign = issue_fixture(project_fixture(team_fixture()))
+
+      body =
+        conn
+        |> bulk_resolve(project, %{ids: [one.id, "#{two.id}", ignored.id, foreign.id, 999_999]})
+        |> response(200)
+
+      assert body =~ "Resolved: 2"
+      assert body =~ "Skipped ids: #{ignored.id}, #{foreign.id}, 999999"
+      assert issue_status(one) == :resolved
+      assert issue_status(two) == :resolved
+      assert issue_status(untouched) == :unresolved
+      assert issue_status(ignored) == :ignored
+      assert issue_status(foreign) == :unresolved
+    end
+
+    test "with ids and a date, resolves only issues matching both", %{
+      conn: conn,
+      project: project
+    } do
+      old = stale_issue(project, "old")
+      recent = stale_issue(project, "recent", %{last_seen_at: days_ago(2)})
+      other_old = stale_issue(project, "other-old")
+
+      body =
+        conn
+        |> bulk_resolve(project, %{ids: [old.id, recent.id], last_seen_before: days_ago(7)})
+        |> response(200)
+
+      assert body =~ "Resolved: 1"
+      assert body =~ "Skipped ids: #{recent.id}"
+      assert issue_status(old) == :resolved
+      assert issue_status(recent) == :unresolved
+      assert issue_status(other_old) == :unresolved
+    end
+
+    test "refuses missing, invalid, future or too recent selectors", %{
+      conn: conn,
+      project: project
+    } do
+      issue = stale_issue(project, "old")
+
+      for {body, message} <- [
+            {%{}, "and/or `ids`"},
+            {%{dry_run: true}, "and/or `ids`"},
+            {%{last_seen_before: "last tuesday"}, "ISO 8601"},
+            {%{last_seen_before: DateTime.add(DateTime.utc_now(), 3600)}, "in the future"},
+            {%{last_seen_before: days_ago(0) |> DateTime.add(-3600)}, "at least 1 day ago"},
+            {%{ids: []}, "`ids` is empty"},
+            {%{ids: ["abc"]}, "positive integer"},
+            {%{ids: "1,2"}, "positive integer"},
+            {%{ids: Enum.to_list(1..501)}, "at most 500"},
+            {%{ids: [issue.id], dry_run: "maybe"}, "`dry_run`"}
+          ] do
+        assert conn |> bulk_resolve(project, body) |> response(400) =~ message
+      end
+
+      assert issue_status(issue) == :unresolved
+    end
+
+    test "returns 404 for projects the token can't see", %{conn: conn} do
+      foreign = issue_fixture(project_fixture(team_fixture()), %{last_seen_at: days_ago(20)})
+
+      assert conn
+             |> bulk_resolve(foreign.project, %{last_seen_before: days_ago(14)})
+             |> response(404)
+
+      assert issue_status(foreign) == :unresolved
+    end
+
+    test "needs the errors:write scope for OAuth tokens", %{user: user, project: project} do
+      issue = stale_issue(project, "old")
+      {client, _secret} = oauth_client_fixture()
+      tokens = oauth_tokens_fixture(Scope.for_user(user), client, ["errors:read"])
+
+      assert tokens.access_token
+             |> bearer()
+             |> bulk_resolve(project, %{ids: [issue.id]})
+             |> json_response(403) == %{
+               "error" => "insufficient_scope",
+               "scope" => "errors:write"
+             }
+
+      assert issue_status(issue) == :unresolved
+
+      tokens = oauth_tokens_fixture(Scope.for_user(user), client, ["errors:write"])
+
+      assert tokens.access_token
+             |> bearer()
+             |> bulk_resolve(project, %{ids: [issue.id]})
+             |> response(200) =~ "Resolved: 1"
+
+      assert issue_status(issue) == :resolved
+    end
+
+    test "requires a token", %{project: project} do
+      issue = stale_issue(project, "old")
+      assert build_conn() |> bulk_resolve(project, %{ids: [issue.id]}) |> response(401)
+      assert issue_status(issue) == :unresolved
+    end
+
+    test "is listed in the API index", %{conn: conn} do
+      assert conn |> get(~p"/api/v1/") |> response(200) =~ "/issues/resolve` — resolve many"
+    end
+  end
+
   describe "ignore" do
     test "ignores an issue", %{conn: conn, project: project} do
       issue = issue_fixture(project)
