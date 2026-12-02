@@ -43,6 +43,7 @@ defmodule ArgusWeb.AgentController do
       - `ids`: list of issue ids (max #{@bulk_resolve_max_ids}); with `last_seen_before` too, an issue must match both
       - `dry_run`: `true` shows what would be resolved without changing anything (default `false`)
       - at most #{@bulk_resolve_limit} issues per call, oldest activity first; `Remaining:` says how many more matched
+      - notifications: with `last_seen_before`, one summary for the call (email + project webhook, event `issues_bulk_resolved`); with `ids` only, one per issue; none on a dry run
     - `POST #{url(~p"/api/v1/projects/:slug/issues/:id/ignore")}` — mark an issue as ignored; it stays ignored if it happens again
     - `GET #{url(~p"/api/v1/projects/:slug/issues/:id/occurrences")}` — occurrences of an issue, newest first
       - `page`, `per_page` (default #{@occurrence_page.default}, max #{@occurrence_page.max})

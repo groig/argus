@@ -423,6 +423,157 @@ defmodule Argus.Projects.IssueNotifierTest do
     refute_receive {:webhook_request, _payload}
   end
 
+  describe "resolving matching issues" do
+    setup do
+      %{user: actor, project: project} = workspace_fixture()
+      first = insert_issue(project)
+      second = insert_issue(project, fingerprint: "RuntimeError|second|billing.jobs.sync")
+      flush_emails()
+
+      project = configure_webhook!(project, lifecycle_template())
+      test_pid = self()
+
+      Req.Test.stub(Argus.IssueWebhookStub, fn conn ->
+        {:ok, body, conn} = Plug.Conn.read_body(conn)
+        send(test_pid, {:webhook_request, Jason.decode!(body)})
+        Req.Test.json(conn, %{"ok" => true})
+      end)
+
+      %{actor: actor, project: project, issues: [first, second]}
+    end
+
+    # Emails received so far, except the asynchronous "new issue" ones from the setup.
+    defp resolve_emails(acc \\ []) do
+      receive do
+        {:email, email} -> resolve_emails([email | acc])
+      after
+        0 ->
+          acc
+          |> Enum.reverse()
+          |> Enum.reject(&String.starts_with?(&1.subject, "[Argus] New issue"))
+      end
+    end
+
+    test "by date sends one summary webhook and one email, nothing per issue", %{
+      actor: actor,
+      project: project,
+      issues: [first, second]
+    } do
+      assert {:ok, %{issues: [_, _], remaining: 0}} =
+               Projects.resolve_matching_issues(
+                 project,
+                 %{last_seen_before: ~U[2026-04-01 00:00:00Z], ids: [first.id, second.id]},
+                 actor: actor,
+                 sync?: true
+               )
+
+      assert_received {:webhook_request, payload}
+      assert payload["event"] == "issues_bulk_resolved"
+
+      assert payload["event_label"] ==
+               "Resolved 2 issues not seen since 2026-04-01 (by #{actor.name})"
+
+      assert payload["actor_email"] == actor.email
+      assert payload["change_from"] == "unresolved"
+      assert payload["change_to"] == "resolved"
+      refute_received {:webhook_request, _payload}
+
+      assert [email] = resolve_emails()
+      assert email.to == [{actor.name, actor.email}]
+
+      assert email.subject =~
+               "Issues resolved in #{project.name}: 2 issues not seen since 2026-04-01"
+
+      assert email.text_body =~ "- ##{first.id} RuntimeError: boom"
+      assert email.text_body =~ "- ##{second.id} RuntimeError: boom"
+    end
+
+    test "the summary webhook payload carries the count, sample and remaining", %{
+      actor: actor,
+      project: project,
+      issues: [first, second]
+    } do
+      {:ok, project} =
+        Projects.update_project_webhook(project, %{
+          "webhook_url" => "https://hooks.argus.test/issues",
+          "webhook_body_template" =>
+            ~s({"text": "{{issue.title}}", "count": "{{bulk.count}}", "remaining": "{{bulk.remaining}}", "sample": "{{bulk.sample}}", "url": "{{url}}"})
+        })
+
+      assert {:ok, %{issues: [resolved], remaining: 1}} =
+               Projects.resolve_matching_issues(
+                 project,
+                 %{last_seen_before: ~U[2026-04-01 12:30:00Z]},
+                 actor: actor,
+                 limit: 1,
+                 sync?: true
+               )
+
+      assert resolved.id in [first.id, second.id]
+      assert_received {:webhook_request, payload}
+      assert payload["count"] == 1
+      assert payload["remaining"] == 1
+      assert [%{"id" => id, "title" => "RuntimeError: boom"}] = payload["sample"]
+      assert id == resolved.id
+
+      assert payload["text"] ==
+               "Resolved 1 issue not seen since 2026-04-01T12:30:00Z (by #{actor.name}): " <>
+                 "RuntimeError: boom. 1 more matching issues remain unresolved"
+
+      assert payload["url"] =~ "/projects/#{project.slug}/issues?status=resolved"
+      refute_received {:webhook_request, _payload}
+    end
+
+    test "by ids only notifies each issue", %{actor: actor, project: project, issues: issues} do
+      ids = Enum.map(issues, & &1.id)
+
+      assert {:ok, %{issues: [_, _]}} =
+               Projects.resolve_matching_issues(project, %{ids: ids}, actor: actor, sync?: true)
+
+      assert_received {:webhook_request, %{"event" => "issue_resolved", "issue_id" => one}}
+      assert_received {:webhook_request, %{"event" => "issue_resolved", "issue_id" => two}}
+      assert Enum.sort([one, two]) == Enum.sort(ids)
+      refute_received {:webhook_request, _payload}
+
+      assert [
+               %{subject: "[Argus] Issue resolved" <> _},
+               %{subject: "[Argus] Issue resolved" <> _}
+             ] =
+               resolve_emails()
+    end
+
+    test "a dry run notifies nobody", %{actor: actor, project: project, issues: issues} do
+      for criteria <- [
+            %{last_seen_before: ~U[2026-04-01 00:00:00Z]},
+            %{ids: Enum.map(issues, & &1.id)}
+          ] do
+        assert {:ok, %{issues: [_, _]}} =
+                 Projects.resolve_matching_issues(project, criteria,
+                   actor: actor,
+                   dry_run: true,
+                   sync?: true
+                 )
+      end
+
+      refute_received {:webhook_request, _payload}
+      assert resolve_emails() == []
+      assert Enum.all?(issues, &(Repo.reload!(&1).status == :unresolved))
+    end
+
+    test "open issue pages get one update message", %{project: project, issues: issues} do
+      Projects.subscribe_to_issues(project)
+      ids = Enum.map(issues, & &1.id)
+
+      Projects.resolve_matching_issues(project, %{last_seen_before: ~U[2026-04-01 00:00:00Z]},
+        sync?: true
+      )
+
+      assert_received {:error_events_updated, updated_ids}
+      assert Enum.sort(updated_ids) == Enum.sort(ids)
+      refute_received {:error_event_updated, _issue}
+    end
+  end
+
   test "does not post a webhook when the project has no webhook configured" do
     %{project: project} = workspace_fixture()
     issue = insert_issue(project)

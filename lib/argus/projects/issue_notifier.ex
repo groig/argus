@@ -70,6 +70,237 @@ defmodule Argus.Projects.IssueNotifier do
       :ok
   end
 
+  @bulk_email_sample 20
+  @bulk_title_sample 3
+
+  @doc """
+  One summary for issues resolved together by date (`Projects.resolve_matching_issues/3`), sent
+  through the same channels as a resolve notification: the project webhook (event
+  `issues_bulk_resolved`, with the usual payload keys plus `bulk`) and one email to each person a
+  resolve notification for any of the issues would reach.
+
+  Options: `:actor`, `:last_seen_before`, `:remaining` (matching issues left over the per-call
+  limit), `:sync?`.
+  """
+  def notify_bulk_resolved_async(%Project{} = project, issues, opts \\ [])
+      when is_list(issues) and is_list(opts) do
+    cond do
+      Keyword.get(opts, :sync?, false) ->
+        deliver_bulk_resolved(project, issues, Keyword.delete(opts, :sync?))
+
+      sync_delivery?() ->
+        @task_supervisor
+        |> Task.Supervisor.async_nolink(fn -> bulk_resolved_from_task(project, issues, opts) end)
+        |> Task.await(:infinity)
+
+      true ->
+        Task.Supervisor.start_child(@task_supervisor, fn ->
+          bulk_resolved_from_task(project, issues, opts)
+        end)
+
+        :ok
+    end
+  rescue
+    error ->
+      Logger.warning(
+        "failed to start bulk resolve notification task: #{Exception.message(error)}"
+      )
+
+      :ok
+  end
+
+  def deliver_bulk_resolved(%Project{} = project, issues, opts \\ []) do
+    project = Repo.preload(project, [team: [team_members: :user]], force: true)
+    issues = Repo.preload(issues, :assignee)
+    summary = bulk_summary(project, issues, opts)
+
+    if Mailer.enabled?() do
+      issues
+      |> Enum.flat_map(fn issue -> recipients(%{issue | project: project}, :resolved) end)
+      |> Enum.uniq_by(& &1.id)
+      |> Enum.each(fn recipient ->
+        summary |> bulk_resolved_email(recipient) |> Mailer.try_deliver()
+      end)
+    end
+
+    case project_webhook(project) do
+      nil ->
+        :ok
+
+      {webhook_url, template} ->
+        summary
+        |> bulk_resolved_payload()
+        |> render_and_post_webhook(webhook_url, template, "bulk resolve webhook")
+
+        :ok
+    end
+  end
+
+  defp bulk_resolved_from_task(project, issues, opts) do
+    unless project_webhook(project) &&
+             match?({Req.Test, _stub}, Keyword.get(req_options(), :plug)) do
+      Process.delete(:"$callers")
+    end
+
+    deliver_bulk_resolved(project, issues, opts)
+  end
+
+  defp bulk_summary(project, issues, opts) do
+    actor = Keyword.get(opts, :actor)
+    remaining = Keyword.get(opts, :remaining, 0)
+    count = length(issues)
+    since = format_since(Keyword.get(opts, :last_seen_before))
+    noun = if count == 1, do: "issue", else: "issues"
+    by = if actor, do: " (by #{user_name(actor)})", else: ""
+
+    sample =
+      Enum.map(issues, fn issue ->
+        %{
+          id: issue.id,
+          title: issue.title,
+          last_seen_at: DateTime.to_iso8601(issue.last_seen_at),
+          url: issue_url(%{issue | project: project})
+        }
+      end)
+
+    titles = sample |> Enum.take(@bulk_title_sample) |> Enum.map_join(", ", & &1.title)
+    more = count - @bulk_title_sample
+
+    title =
+      "Resolved #{count} #{noun} not seen since #{since}#{by}: #{titles}" <>
+        if(more > 0, do: ", and #{more} more", else: "") <>
+        if(remaining > 0, do: ". #{remaining} more matching issues remain unresolved", else: "")
+
+    %{
+      project: project,
+      actor: actor,
+      count: count,
+      remaining: remaining,
+      since: since,
+      headline: "Resolved #{count} #{noun} not seen since #{since}#{by}",
+      title: title,
+      sample: sample,
+      occurrence_count: Enum.sum(Enum.map(issues, & &1.occurrence_count)),
+      url: "#{ArgusWeb.Endpoint.url()}/projects/#{project.slug}/issues?status=resolved"
+    }
+  end
+
+  defp format_since(%DateTime{hour: 0, minute: 0, second: 0} = datetime),
+    do: datetime |> DateTime.to_date() |> Date.to_iso8601()
+
+  defp format_since(%DateTime{} = datetime), do: DateTime.to_iso8601(datetime)
+  defp format_since(_other), do: "the given date"
+
+  defp bulk_summary_lines(summary) do
+    sample = Enum.take(summary.sample, @bulk_email_sample)
+    more = summary.count - length(sample)
+
+    Enum.map(sample, &"- ##{&1.id} #{&1.title} (last seen #{&1.last_seen_at})") ++
+      if(more > 0, do: ["… and #{more} more."], else: []) ++
+      if(summary.remaining > 0,
+        do: [
+          "#{summary.remaining} more matching issues are still unresolved (over the per-call limit)."
+        ],
+        else: []
+      )
+  end
+
+  defp bulk_resolved_payload(summary) do
+    project = summary.project
+    change = %{field: :status, from: :unresolved, to: :resolved}
+
+    %{
+      event: "issues_bulk_resolved",
+      event_label: summary.headline,
+      occurred_at: DateTime.utc_now(:second) |> DateTime.to_iso8601(),
+      issue: %{
+        id: nil,
+        title: summary.title,
+        message: Enum.join([summary.headline <> "." | bulk_summary_lines(summary)], "\n"),
+        reason: nil,
+        code_path: nil,
+        request_path: nil,
+        fingerprint: nil,
+        level: nil,
+        status: :resolved,
+        occurrence_count: summary.occurrence_count,
+        culprit: nil,
+        platform: nil
+      },
+      project: %{id: project.id, name: project.name, slug: project.slug},
+      team: %{id: project.team.id, name: project.team.name},
+      actor: webhook_user(summary.actor),
+      target_user: nil,
+      assignee: nil,
+      change: change,
+      status_change: %{from: :unresolved, to: :resolved},
+      assignment_change: nil,
+      occurrence: nil,
+      request: nil,
+      sdk: nil,
+      tags: nil,
+      contexts: nil,
+      extra: nil,
+      bulk: %{
+        count: summary.count,
+        remaining: summary.remaining,
+        last_seen_before: summary.since,
+        sample: Enum.take(summary.sample, @bulk_email_sample)
+      },
+      url: summary.url
+    }
+  end
+
+  defp bulk_resolved_email(summary, %User{} = recipient) do
+    project = summary.project
+    lines = bulk_summary_lines(summary)
+    actor_line = actor_text_line(summary.actor)
+
+    text_body = """
+    #{recipient.name},
+
+    #{summary.headline} in #{project.name} (#{project.team.name}).
+    They reopen automatically if they happen again.
+    #{actor_line}
+    #{Enum.join(lines, "\n")}
+
+    Resolved issues:
+    #{summary.url}
+    """
+
+    html_lines =
+      Enum.map_join(lines, "\n", fn line ->
+        ~s(<li style="margin: 0 0 4px 0;">#{escape(line)}</li>)
+      end)
+
+    html_body = """
+    <div style="font-family: ui-sans-serif, system-ui, sans-serif; color: #111827; line-height: 1.6; max-width: 560px; margin: 0 auto; padding: 24px;">
+      <p style="margin: 0 0 12px 0;">#{escape(recipient.name)},</p>
+      <p style="margin: 0 0 16px 0;"><strong>#{escape(summary.headline)}</strong> in <strong>#{escape(project.name)}</strong> (#{escape(project.team.name)}). They reopen automatically if they happen again.</p>
+      <ul style="margin: 0 0 20px 0; padding: 16px 16px 16px 32px; border: 1px solid #e5e7eb; background: #ffffff; color: #4b5563;">
+        #{html_lines}
+      </ul>
+      <p style="margin: 0;">
+        <a href="#{summary.url}" style="display: inline-block; background: #0ea5e9; color: #ffffff; text-decoration: none; padding: 10px 16px; font-weight: 600;">Open resolved issues</a>
+      </p>
+    </div>
+    """
+
+    noun = if summary.count == 1, do: "issue", else: "issues"
+
+    Swoosh.Email.new()
+    |> Swoosh.Email.to({recipient.name, recipient.email})
+    |> Swoosh.Email.from(Mailer.from())
+    |> Swoosh.Email.subject(
+      "[Argus] Issues resolved in #{project.name}: #{summary.count} #{noun} not seen since #{summary.since}"
+    )
+    |> Swoosh.Email.text_body(text_body)
+    |> Swoosh.Email.html_body(html_body)
+  end
+
+  defp escape(value),
+    do: value |> to_string() |> Phoenix.HTML.html_escape() |> Phoenix.HTML.safe_to_string()
+
   def deliver(%ErrorEvent{} = issue, event, opts \\ []) when event in @issue_events do
     issue
     |> deliver_emails(event, opts)
@@ -143,8 +374,10 @@ defmodule Argus.Projects.IssueNotifier do
     end
   end
 
-  defp team_recipients(%ErrorEvent{} = issue) do
-    issue.project.team.team_members
+  defp team_recipients(%ErrorEvent{} = issue), do: team_recipients(issue.project)
+
+  defp team_recipients(%Project{} = project) do
+    project.team.team_members
     |> Enum.map(& &1.user)
     |> Enum.filter(&confirmed_user?/1)
     |> Enum.uniq_by(& &1.id)
