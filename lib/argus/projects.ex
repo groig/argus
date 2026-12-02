@@ -512,6 +512,89 @@ defmodule Argus.Projects do
     count
   end
 
+  @doc """
+  Resolves a project's unresolved issues that match `criteria`, oldest activity first, at most
+  `:limit` per call. Resolved and ignored issues are never touched.
+
+  `criteria` takes `:last_seen_before` (a `DateTime`; the issue's last event is older than it)
+  and/or `:ids` (issue ids). With both, an issue must match both.
+
+  Options: `:actor`, `:limit` (default 1000), `:dry_run` (default `false`: nothing changes, the
+  result shows what would). The update runs in one transaction; afterwards each resolved issue is
+  broadcast and notified exactly as `update_error_event_status/3` does, and it reopens when a new
+  event arrives.
+
+  Returns `{:ok, %{issues: issues, remaining: count}}`: the issues resolved (or that would be),
+  ordered by last event, and how many more matched over the limit.
+  """
+  def resolve_matching_issues(%Project{id: project_id}, criteria, opts \\ []) do
+    limit = Keyword.get(opts, :limit, 1000)
+    dry_run? = Keyword.get(opts, :dry_run, false)
+
+    matching =
+      from(error_event in ErrorEvent,
+        where: error_event.project_id == ^project_id and error_event.status == :unresolved
+      )
+      |> maybe_last_seen_before(Map.get(criteria, :last_seen_before))
+      |> maybe_ids(Map.get(criteria, :ids))
+
+    {:ok, {issues, remaining}} =
+      Repo.transact(fn ->
+        total = Repo.aggregate(matching, :count)
+
+        issues =
+          matching
+          |> order_by([error_event], asc: error_event.last_seen_at, asc: error_event.id)
+          |> limit(^limit)
+          |> lock("FOR UPDATE")
+          |> Repo.all()
+
+        issues =
+          if dry_run? or issues == [] do
+            issues
+          else
+            now = DateTime.utc_now(:second)
+            ids = Enum.map(issues, & &1.id)
+
+            Repo.update_all(
+              from(error_event in ErrorEvent, where: error_event.id in ^ids),
+              set: [status: :resolved, updated_at: now]
+            )
+
+            Enum.map(issues, &%{&1 | status: :resolved, updated_at: now})
+          end
+
+        {:ok, {issues, total - length(issues)}}
+      end)
+
+    issues = Repo.preload(issues, [:project, :assignee])
+
+    unless dry_run? do
+      Enum.each(issues, fn error_event ->
+        broadcast_issue({:error_event_updated, error_event})
+
+        maybe_notify_issue(
+          error_event,
+          :resolved,
+          notification_opts(opts,
+            change: %{field: :status, from: :unresolved, to: :resolved},
+            status_change: %{from: :unresolved, to: :resolved}
+          )
+        )
+      end)
+    end
+
+    {:ok, %{issues: issues, remaining: remaining}}
+  end
+
+  defp maybe_last_seen_before(query, nil), do: query
+
+  defp maybe_last_seen_before(query, %DateTime{} = before),
+    do: where(query, [error_event], error_event.last_seen_at < ^before)
+
+  defp maybe_ids(query, nil), do: query
+  defp maybe_ids(query, ids), do: where(query, [error_event], error_event.id in ^ids)
+
   def list_assignable_users(%Project{} = project) do
     Repo.all(
       from user in User,
